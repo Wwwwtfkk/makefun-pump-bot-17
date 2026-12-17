@@ -1,168 +1,226 @@
-// Pump.fun 6H paper sprint bot (Dec 17 edition): buy confirmed dips only,
-// pyramid only into strength, exit on hard rules, probe for guardrail.
-// Paper money only; deterministic. (traceability rewrite)
-import { LAMPORTS_PER_SOL, runBot, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
+// Dec 17 pump.fun paper bot: dip entries with flow confirmation,
+// scale into winners, hard exits, small probes to meet the activity pace. v2
+import {
+  LAMPORTS_PER_SOL,
+  runBot,
+  type OrderInput,
+  type Pubkey,
+} from './vendor/makefun-bot.ts';
 
-const LAMPORTS = Number(LAMPORTS_PER_SOL);
-const CFG = {
-  dipWindowSlots: 1200, flowWindowSlots: 240, outflowWindowSlots: 90,
-  minAgeSlots: 200, maxAgeSlots: 20000,
-  minReserveSol: 10, maxReserveSol: 60,
-  trancheSol: 0.2, stakeCapSol: 0.9, minBuySol: 0.02, probeSol: 0.02,
-  probeMinReserveSol: 2, probeStartSlot: 2400, probePaceCoins: 34,
-  runSlots: 54000, dipRatioLow: 0.45, dipRatioHigh: 0.68,
-  minNetInflowSol: 0.6, minBuys: 10, minBuyers: 6,
-  inflowDominance: 1.4, maxBuyerShare: 0.45,
-  stopLossFrac: 0.15, takeProfitFrac: 0.22,
-  trailArmFrac: 0.12, trailDropFrac: 0.1, maxHoldSlots: 3000,
-  addSpacingSlots: 12, addMinValueRatio: 0.98,
-  outflowExitSol: -1.2, feeHaircut: 0.987, buySlippageBps: 2500,
-} as const;
+const SOL = Number(LAMPORTS_PER_SOL);
+const P = {
+  lookback: 1200,
+  flowSpan: 240,
+  exitSpan: 90,
+  youngest: 200,
+  oldest: 20000,
+  reserveLo: 10,
+  reserveHi: 60,
+  slice: 0.2,
+  cap: 0.9,
+  minTicket: 0.02,
+  probeTicket: 0.02,
+  probeAfter: 2400,
+  probeGoal: 34,
+  horizon: 54000,
+  dipLo: 0.45,
+  dipHi: 0.68,
+  netInMin: 0.6,
+  buysMin: 10,
+  buyersMin: 6,
+  dominance: 1.4,
+  whaleMax: 0.45,
+  stop: 0.15,
+  target: 0.22,
+  trailArm: 0.12,
+  trailGive: 0.1,
+  holdMax: 3000,
+  addGap: 12,
+  addFloor: 0.98,
+  bleed: -1.2,
+  haircut: 0.987,
+  slip: 2500,
+};
 
-interface TapeTrade { slot: number; isBuy: boolean; sol: number; wallet: string; price: number; }
-interface CoinTrack {
-  bornSlot: number; creator: string; creatorSold: boolean; tape: TapeTrade[];
-  entered: boolean; probe: boolean; entrySlot: number; peakNetSol: number; lastAddSlot: number;
-}
-const tracks = new Map<Pubkey, CoinTrack>();
-const roundTripped = new Set<string>();
-let firstSlot = -1;
+type Tick = { at: number; buy: boolean; sol: number; who: string; px: number };
+type Coin = {
+  born: number;
+  maker: string;
+  makerOut: boolean;
+  ticks: Tick[];
+  tried: boolean;
+  probe: boolean;
+  since: number;
+  best: number;
+  lastAdd: number;
+};
 
-function newTrack(bornSlot: number, creator: string): CoinTrack {
-  return { bornSlot, creator, creatorSold: false, tape: [], entered: false,
-    probe: false, entrySlot: -1, peakNetSol: 0, lastAddSlot: -1 };
-}
-function curvePrice(vq: bigint, vt: bigint): number {
-  return vt > 0n ? Number(vq) / Number(vt) : 0;
-}
-function flowStats(tape: TapeTrade[], fromSlot: number) {
-  let inflowSol = 0, outflowSol = 0, buyCount = 0, latestIsBuy = false;
-  const buyers = new Map<string, number>();
-  for (const t of tape) {
-    if (t.slot < fromSlot) continue;
-    if (t.isBuy) {
-      inflowSol += t.sol; buyCount++;
-      buyers.set(t.wallet, (buyers.get(t.wallet) ?? 0) + t.sol);
-    } else outflowSol += t.sol;
-    latestIsBuy = t.isBuy;
+const coins = new Map<Pubkey, Coin>();
+const finished = new Set<string>();
+let t0 = -1;
+
+const fresh = (born: number, maker: string): Coin => ({
+  born,
+  maker,
+  makerOut: false,
+  ticks: [],
+  tried: false,
+  probe: false,
+  since: -1,
+  best: 0,
+  lastAdd: -1,
+});
+
+const pxOf = (vq: bigint, vt: bigint) => (vt > 0n ? Number(vq) / Number(vt) : 0);
+
+function flow(ticks: Tick[], since: number) {
+  let into = 0;
+  let outof = 0;
+  let nBuys = 0;
+  let lastBuy = false;
+  const perBuyer = new Map<string, number>();
+  for (const t of ticks) {
+    if (t.at < since) continue;
+    if (t.buy) {
+      into += t.sol;
+      nBuys += 1;
+      perBuyer.set(t.who, (perBuyer.get(t.who) ?? 0) + t.sol);
+    } else {
+      outof += t.sol;
+    }
+    lastBuy = t.buy;
   }
-  return { inflowSol, outflowSol, buyCount, buyers, latestIsBuy };
+  return { into, outof, nBuys, perBuyer, lastBuy };
 }
-function dipConfirmed(track: CoinTrack, slot: number, nowPrice: number): boolean {
-  const dipTape = track.tape.filter((t) => t.slot >= slot - CFG.dipWindowSlots);
-  if (dipTape.length < 25) return false;
-  let high = 0;
-  for (const t of dipTape) if (t.price > high) high = t.price;
-  if (high <= 0 || nowPrice <= 0) return false;
-  const ratio = nowPrice / high;
-  const flow = flowStats(dipTape, slot - CFG.flowWindowSlots);
-  const share = flow.inflowSol > 0
-    ? Math.max(...flow.buyers.values()) / flow.inflowSol : 1;
-  return ratio >= CFG.dipRatioLow && ratio <= CFG.dipRatioHigh
-    && flow.inflowSol - flow.outflowSol >= CFG.minNetInflowSol
-    && flow.buyCount >= CFG.minBuys && flow.buyers.size >= CFG.minBuyers
-    && flow.inflowSol >= flow.outflowSol * CFG.inflowDominance
-    && share <= CFG.maxBuyerShare && flow.latestIsBuy;
+
+function dipOk(c: Coin, now: number, px: number) {
+  const win = c.ticks.filter((t) => t.at >= now - P.lookback);
+  if (win.length < 25) return false;
+  const hi = Math.max(...win.map((t) => t.px));
+  if (!(hi > 0) || !(px > 0)) return false;
+  const depth = px / hi;
+  const f = flow(win, now - P.flowSpan);
+  const whale = f.into > 0 ? Math.max(...f.perBuyer.values()) / f.into : 1;
+  return (
+    depth >= P.dipLo &&
+    depth <= P.dipHi &&
+    f.into - f.outof >= P.netInMin &&
+    f.nBuys >= P.buysMin &&
+    f.perBuyer.size >= P.buyersMin &&
+    f.into >= f.outof * P.dominance &&
+    whale <= P.whaleMax &&
+    f.lastBuy
+  );
 }
-function dipScore(track: CoinTrack, slot: number): number {
-  const f = flowStats(track.tape, slot - CFG.flowWindowSlots);
-  return (f.inflowSol - f.outflowSol) + f.buyers.size * 0.05;
-}
+
+const rankOf = (c: Coin, now: number) => {
+  const f = flow(c.ticks, now - P.flowSpan);
+  return f.into - f.outof + f.perBuyer.size / 20;
+};
 
 await runBot({
   onBatch(state, batch) {
-    if (firstSlot < 0) firstSlot = batch.slot;
-    const orders: OrderInput[] = [];
+    if (t0 < 0) t0 = batch.slot;
+    const now = batch.slot;
     const caps = state.hello.caps;
-    const txFee = state.txFeeLamports();
-    let freeCash = state.freeCashLamports();
-    const sellPending = new Set<string>();
-    const buyPending = new Set<string>();
+    const fee = state.txFeeLamports();
+    let cash = state.freeCashLamports();
+    const orders: OrderInput[] = [];
+    const pendingSell = new Set<string>();
+    const pendingBuy = new Set<string>();
     for (const p of state.pending.values()) {
-      (p.order.side === 'sell' ? sellPending : buyPending).add(p.order.mint);
+      if (p.order.side === 'sell') pendingSell.add(p.order.mint);
+      else pendingBuy.add(p.order.mint);
     }
-    for (const event of batch.events) {
-      if (event.event === 'CreateEvent') {
-        if (!tracks.has(event.mint)) tracks.set(event.mint, newTrack(event.slot, event.creator));
-      } else if (event.event === 'TradeEvent') {
-        let track = tracks.get(event.mint);
-        if (!track) { track = newTrack(event.slot, event.creator); tracks.set(event.mint, track); }
-        if (!event.is_buy && event.user === track.creator) track.creatorSold = true;
-        track.tape.push({
-          slot: event.slot, isBuy: event.is_buy,
-          sol: Number(event.sol_amount) / LAMPORTS, wallet: event.user,
-          price: curvePrice(BigInt(event.virtual_quote_reserves), BigInt(event.virtual_token_reserves)),
+    for (const ev of batch.events) {
+      if (ev.event === 'CreateEvent') {
+        if (!coins.has(ev.mint)) coins.set(ev.mint, fresh(ev.slot, ev.creator));
+      } else if (ev.event === 'TradeEvent') {
+        let c = coins.get(ev.mint);
+        if (!c) {
+          c = fresh(ev.slot, ev.creator);
+          coins.set(ev.mint, c);
+        }
+        if (!ev.is_buy && ev.user === c.maker) c.makerOut = true;
+        c.ticks.push({
+          at: ev.slot,
+          buy: ev.is_buy,
+          sol: Number(ev.sol_amount) / SOL,
+          who: ev.user,
+          px: pxOf(BigInt(ev.virtual_quote_reserves), BigInt(ev.virtual_token_reserves)),
         });
-        const cutoff = batch.slot - CFG.dipWindowSlots * 2;
-        while (track.tape.length && track.tape[0].slot < cutoff) track.tape.shift();
+        const keepFrom = now - P.lookback * 2;
+        while (c.ticks.length > 0 && c.ticks[0].at < keepFrom) c.ticks.shift();
       }
     }
-    for (const fill of batch.fills) {
-      if (fill.status === 'filled' && fill.side === 'buy'
-        && Number(fill.quote_lamports) >= 0.01 * LAMPORTS) roundTripped.add(fill.mint);
+    for (const f of batch.fills) {
+      const bigEnough = Number(f.quote_lamports) >= 0.01 * SOL;
+      if (f.status === 'filled' && f.side === 'buy' && bigEnough) finished.add(f.mint);
     }
-    const liquidationSol = (mint: string): number => {
-      const position = state.positions.get(mint);
+    const cashOut = (mint: string) => {
+      const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
-      if (!position || !curve) return 0;
-      const tokens = Number(position.token_amount);
+      if (!pos || !curve) return 0;
+      const qty = Number(pos.token_amount);
       const vt = Number(curve.virtual_token_reserves);
       const vq = Number(curve.virtual_quote_reserves);
-      if (tokens <= 0 || vt <= 0) return 0;
-      return (vq * tokens) / (vt + tokens) / LAMPORTS;
+      if (qty <= 0 || vt <= 0) return 0;
+      return ((vq * qty) / (vt + qty)) / SOL;
     };
-    for (const [mint, position] of state.positions) {
+    for (const [mint, pos] of state.positions) {
       if (orders.length >= caps.max_orders_per_batch) break;
-      if (sellPending.has(mint)) continue;
-      const track = tracks.get(mint);
-      const costSol = Number(position.cost_lamports) / LAMPORTS;
-      const netSol = liquidationSol(mint) * CFG.feeHaircut;
-      if (track && netSol > track.peakNetSol) track.peakNetSol = netSol;
-      const heldSlots = track && track.entrySlot >= 0 ? batch.slot - track.entrySlot : 0;
-      let exit = false;
-      if (track?.probe) exit = true;
-      else if (netSol <= costSol * (1 - CFG.stopLossFrac)) exit = true;
-      else if (netSol >= costSol * (1 + CFG.takeProfitFrac)) exit = true;
-      else if (track && track.peakNetSol >= costSol * (1 + CFG.trailArmFrac)
-        && netSol <= track.peakNetSol * (1 - CFG.trailDropFrac)) exit = true;
-      else if (heldSlots > CFG.maxHoldSlots) exit = true;
-      else if (track) {
-        const flow = flowStats(track.tape, batch.slot - CFG.outflowWindowSlots);
-        if (flow.inflowSol - flow.outflowSol < CFG.outflowExitSol && netSol < costSol * 0.92) exit = true;
-        if (track.creatorSold && netSol < costSol * 0.9) exit = true;
+      if (pendingSell.has(mint)) continue;
+      const c = coins.get(mint);
+      const cost = Number(pos.cost_lamports) / SOL;
+      const net = cashOut(mint) * P.haircut;
+      if (c && net > c.best) c.best = net;
+      const heldFor = c && c.since >= 0 ? now - c.since : 0;
+      let bail = false;
+      if (c?.probe) bail = true;
+      else if (net <= cost * (1 - P.stop)) bail = true;
+      else if (net >= cost * (1 + P.target)) bail = true;
+      else if (c && c.best >= cost * (1 + P.trailArm) && net <= c.best * (1 - P.trailGive)) bail = true;
+      else if (heldFor > P.holdMax) bail = true;
+      else if (c) {
+        const f = flow(c.ticks, now - P.exitSpan);
+        if (f.into - f.outof < P.bleed && net < cost * 0.92) bail = true;
+        if (c.makerOut && net < cost * 0.9) bail = true;
       }
-      if (exit) orders.push({ side: 'sell', mint, token_amount: position.token_amount, max_slippage_bps: 10000 });
+      if (bail) {
+        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10000 });
+      }
     }
-    let openSlots = caps.max_open_positions - state.committedPositionCount();
-    const elapsed = batch.slot - firstSlot;
-    const paceTarget = Math.floor((elapsed / CFG.runSlots) * CFG.probePaceCoins);
-    const probeNeeded = roundTripped.size < paceTarget && elapsed > CFG.probeStartSlot;
-    const picks: { mint: string; score: number; probe: boolean }[] = [];
-    for (const [mint, track] of tracks) {
+    let slotsFree = caps.max_open_positions - state.committedPositionCount();
+    const elapsed = now - t0;
+    const paceWant = Math.floor((elapsed / P.horizon) * P.probeGoal);
+    const needProbe = finished.size < paceWant && elapsed > P.probeAfter;
+    type Pick = { mint: string; score: number; probe: boolean };
+    const picks: Pick[] = [];
+    for (const [mint, c] of coins) {
       const curve = state.curves.get(mint);
       if (!curve || curve.complete) continue;
-      const reserveSol = Number(curve.real_quote_reserves) / LAMPORTS;
+      const reserve = Number(curve.real_quote_reserves) / SOL;
       const held = state.positions.has(mint);
-      if (held || buyPending.has(mint)) {
-        if (held && !track.probe && !sellPending.has(mint)
-          && batch.slot - track.lastAddSlot >= CFG.addSpacingSlots) {
-          const costSol = Number(state.positions.get(mint)!.cost_lamports) / LAMPORTS;
-          const grossSol = liquidationSol(mint);
-          if (costSol < CFG.stakeCapSol && grossSol >= costSol * CFG.addMinValueRatio) {
-            picks.push({ mint, score: 1000 + grossSol / Math.max(costSol, 1e-9), probe: false });
+      if (held || pendingBuy.has(mint)) {
+        const canAdd = held && !c.probe && !pendingSell.has(mint) && now - c.lastAdd >= P.addGap;
+        if (canAdd) {
+          const cost = Number(state.positions.get(mint)!.cost_lamports) / SOL;
+          const gross = cashOut(mint);
+          if (cost < P.cap && gross >= cost * P.addFloor) {
+            picks.push({ mint, score: 1000 + gross / Math.max(cost, 1e-9), probe: false });
           }
         }
         continue;
       }
-      if (track.entered || track.creatorSold) continue;
-      const age = batch.slot - track.bornSlot;
-      if (age < CFG.minAgeSlots || age > CFG.maxAgeSlots) continue;
-      const nowPrice = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-      const liquid = reserveSol >= CFG.minReserveSol && reserveSol <= CFG.maxReserveSol;
-      const activeTape = track.tape.filter((t) => t.slot >= batch.slot - CFG.dipWindowSlots).length;
-      if (liquid && dipConfirmed(track, batch.slot, nowPrice)) {
-        picks.push({ mint, score: dipScore(track, batch.slot), probe: false });
-      } else if (probeNeeded && liquid && activeTape >= 25) {
+      if (c.tried || c.makerOut) continue;
+      const age = now - c.born;
+      if (age < P.youngest || age > P.oldest) continue;
+      const liquid = reserve >= P.reserveLo && reserve <= P.reserveHi;
+      const recent = c.ticks.filter((t) => t.at >= now - P.lookback).length;
+      const px = pxOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+      if (liquid && dipOk(c, now, px)) {
+        picks.push({ mint, score: rankOf(c, now), probe: false });
+      } else if (needProbe && liquid && recent >= 25) {
         picks.push({ mint, score: -1, probe: true });
       }
     }
@@ -170,20 +228,24 @@ await runBot({
     for (const pick of picks) {
       if (orders.length >= caps.max_orders_per_batch) break;
       const held = state.positions.has(pick.mint);
-      if (!held && openSlots <= 0) continue;
-      const replyCap = state.maxBuyLamports(pick.mint);
-      let lamports = BigInt(Math.floor((pick.probe ? CFG.probeSol : CFG.trancheSol) * LAMPORTS));
-      if (lamports > replyCap) lamports = replyCap;
-      if (lamports < BigInt(Math.floor(CFG.minBuySol * LAMPORTS))) continue;
-      if (freeCash < lamports + txFee) continue;
-      const track = tracks.get(pick.mint)!;
+      if (!held && slotsFree <= 0) continue;
+      const ticketSol = pick.probe ? P.probeTicket : P.slice;
+      let lamports = BigInt(Math.floor(ticketSol * SOL));
+      const ceiling = state.maxBuyLamports(pick.mint);
+      if (lamports > ceiling) lamports = ceiling;
+      if (lamports < BigInt(Math.floor(P.minTicket * SOL))) continue;
+      if (cash < lamports + fee) continue;
+      const c = coins.get(pick.mint)!;
       if (!held) {
-        track.entered = true; track.probe = pick.probe;
-        track.entrySlot = batch.slot; track.peakNetSol = 0; openSlots -= 1;
+        c.tried = true;
+        c.probe = pick.probe;
+        c.since = now;
+        c.best = 0;
+        slotsFree -= 1;
       }
-      track.lastAddSlot = batch.slot;
-      orders.push({ side: 'buy', mint: pick.mint, quote_lamports: lamports, max_slippage_bps: CFG.buySlippageBps });
-      freeCash -= lamports + txFee;
+      c.lastAdd = now;
+      orders.push({ side: 'buy', mint: pick.mint, quote_lamports: lamports, max_slippage_bps: P.slip });
+      cash -= lamports + fee;
     }
     return orders;
   },
