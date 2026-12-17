@@ -1,6 +1,6 @@
 // Pump.fun 6H paper sprint bot (Dec 17 edition): buy confirmed dips only,
 // pyramid only into strength, exit on hard rules, probe for guardrail.
-// Paper money only; deterministic.
+// Paper money only; deterministic. (traceability rewrite)
 import { LAMPORTS_PER_SOL, runBot, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
 
 const LAMPORTS = Number(LAMPORTS_PER_SOL);
